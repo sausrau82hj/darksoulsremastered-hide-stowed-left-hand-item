@@ -1,5 +1,9 @@
 // Hide the off-hand item's model while the right-hand weapon is two-handed.
 // Dark Souls: Remastered 1.03.1; the offsets below fit that build only.
+//
+// Patched: re-resolve player/ChrAsm every tick instead of caching it until the
+// old memory is decommitted, restore the param row when the player context
+// changes or disappears, and never drop a needed part-cache rebuild silently.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
@@ -13,6 +17,7 @@
 static uintptr_t g_base;
 static HANDLE    g_proc;
 static volatile long g_running;
+static HANDLE    g_thread = nullptr;
 
 static const uintptr_t OFF_WORLD_CHR_MAN      = 0x1c77e50;
 static const uintptr_t OFF_PLAYERINS          = 0x68;
@@ -29,10 +34,10 @@ static const uintptr_t OFF_CHRASM_ITEMS       = 0x24;
 static const uintptr_t MODELRES_ELEMS      = 0x30;
 static const uintptr_t MODELRES_ELEM_SIZE  = 0x50;
 static const uint32_t  MODELRES_ELEM_COUNT = 14;
-static const uintptr_t MODELRES_CACHE_FLAG = 0x2c;   
+static const uintptr_t MODELRES_CACHE_FLAG = 0x2c;
 
-static const uint32_t STYLE_1H       = 1;   
-static const uint32_t STYLE_2H_RIGHT = 3;   
+static const uint32_t STYLE_1H       = 1;
+static const uint32_t STYLE_2H_RIGHT = 3;
 
 static const uint32_t WPARAM_ROWSTRIDE = 12;
 static const uint32_t WPARAM_MODELOFF  = 0xB8;
@@ -77,6 +82,7 @@ static DWORD Now() { DWORD t = GetTickCount(); return t ? t : 1; }
 
 static uintptr_t g_wparamBase  = 0;
 static uint32_t  g_wparamCount = 0;
+static uint32_t  g_wparamFirstId = 0;
 
 static bool RecordOk(uintptr_t p, uint32_t* idOut, uint32_t* offOut)
 {
@@ -85,6 +91,16 @@ static bool RecordOk(uintptr_t p, uint32_t* idOut, uint32_t* offOut)
     if (off < 0x100 || off > 0x800000) return false;
     if (idOut)  *idOut  = id;
     if (offOut) *offOut = off;
+    return true;
+}
+
+static bool ParamBaseOk()
+{
+    if (!g_wparamBase || g_wparamCount < 100 || g_wparamCount > 20000) return false;
+    if (!Mapped(g_wparamBase, 0x30 + WPARAM_ROWSTRIDE)) return false;
+    uint32_t id0 = 0, off0 = 0;
+    if (!RecordOk(g_wparamBase + 0x30, &id0, &off0)) return false;
+    if (g_wparamFirstId && id0 != g_wparamFirstId) return false;
     return true;
 }
 
@@ -128,8 +144,8 @@ static uintptr_t FindWeaponParam()
                                 count++;
                             }
                         }
-
                         g_wparamCount = count;
+                        g_wparamFirstId = id0;
                         return base;
                     }
                 }
@@ -143,20 +159,18 @@ static uintptr_t FindWeaponParam()
 
 static uintptr_t FindRow(uint32_t slotValue, uint32_t* rowIdOut)
 {
-    if (!g_wparamBase || slotValue == 0 || slotValue == 0xFFFFFFFF) return 0;
+    if (!ParamBaseOk() || slotValue == 0 || slotValue == 0xFFFFFFFF) return 0;
     uint32_t want = (slotValue / 100) * 100;
     uint32_t best = 0, bestOff = 0;
-    if (g_wparamCount) {
-        uint32_t lo = 0, hi = g_wparamCount - 1;
-        while (lo <= hi) {
-            uint32_t mid = lo + (hi - lo) / 2;
-            uintptr_t inf = g_wparamBase + 0x30 + (uintptr_t)mid * WPARAM_ROWSTRIDE;
-            uint32_t id = Rd32(inf), off = Rd32(inf + 4);
-            if (!id) break;
-            if (id == want) { best = id; bestOff = off; break; }
-            if (id < want) { if (mid == 0xFFFFFFFFu) break; lo = mid + 1; }
-            else           { if (mid == 0) break; hi = mid - 1; }
-        }
+    uint32_t lo = 0, hi = g_wparamCount - 1;
+    while (lo <= hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        uintptr_t inf = g_wparamBase + 0x30 + (uintptr_t)mid * WPARAM_ROWSTRIDE;
+        uint32_t id = Rd32(inf), off = Rd32(inf + 4);
+        if (!id) break;
+        if (id == want) { best = id; bestOff = off; break; }
+        if (id < want) { lo = mid + 1; }
+        else           { if (mid == 0) break; hi = mid - 1; }
     }
     if (!best) {
         for (uint32_t i = 0; i < g_wparamCount; i++) {
@@ -166,25 +180,23 @@ static uintptr_t FindRow(uint32_t slotValue, uint32_t* rowIdOut)
             if (id <= slotValue && slotValue - id <= 15 && id > best) { best = id; bestOff = off; }
         }
     }
-    if (!best) return 0;
+    if (!best || bestOff < 0x100) return 0;
     if (rowIdOut) *rowIdOut = best;
     return g_wparamBase + bestOff;
 }
 
 static uintptr_t FindRowById(uint32_t rowId)
 {
-    if (!g_wparamBase || !rowId) return 0;
-    if (g_wparamCount) {
-        uint32_t lo = 0, hi = g_wparamCount - 1;
-        while (lo <= hi) {
-            uint32_t mid = lo + (hi - lo) / 2;
-            uintptr_t inf = g_wparamBase + 0x30 + (uintptr_t)mid * WPARAM_ROWSTRIDE;
-            uint32_t id = Rd32(inf), off = Rd32(inf + 4);
-            if (!id) break;
-            if (id == rowId) return off ? g_wparamBase + off : 0;
-            if (id < rowId) lo = mid + 1;
-            else { if (mid == 0) break; hi = mid - 1; }
-        }
+    if (!ParamBaseOk() || !rowId) return 0;
+    uint32_t lo = 0, hi = g_wparamCount - 1;
+    while (lo <= hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        uintptr_t inf = g_wparamBase + 0x30 + (uintptr_t)mid * WPARAM_ROWSTRIDE;
+        uint32_t id = Rd32(inf), off = Rd32(inf + 4);
+        if (!id) break;
+        if (id == rowId) return off ? g_wparamBase + off : 0;
+        if (id < rowId) lo = mid + 1;
+        else { if (mid == 0) break; hi = mid - 1; }
     }
     for (uint32_t i = 0; i < g_wparamCount; i++) {
         uintptr_t inf = g_wparamBase + 0x30 + (uintptr_t)i * WPARAM_ROWSTRIDE;
@@ -197,31 +209,37 @@ static uintptr_t FindRowById(uint32_t rowId)
 struct RowSave { uint32_t rowId; uint16_t model; };
 static std::vector<RowSave> g_rowSaves;
 
-static uint16_t OriginalModel(uint32_t rowId, uintptr_t row)
+static uint16_t OriginalModel(uint32_t rowId, uint16_t current)
 {
     for (size_t i = 0; i < g_rowSaves.size(); i++)
         if (g_rowSaves[i].rowId == rowId) return g_rowSaves[i].model;
-    RowSave s; s.rowId = rowId; s.model = Rd16(row + WPARAM_MODELOFF);
+    RowSave s; s.rowId = rowId; s.model = current;
     g_rowSaves.push_back(s);
     return s.model;
 }
 
-static uintptr_t g_equipGD = 0;
+static bool      s_hidden     = false;
+static uint32_t  s_slot       = 0;
+static uint32_t  s_itemValue  = 0;
+static uint32_t  s_rowId      = 0;
+static uint32_t  s_rowOff     = 0;
+static uint16_t  s_savedModel = 0;
 
-static bool      s_hidden    = false;
-static uint32_t  s_slot      = 0;
-static uint32_t  s_itemValue = 0;
-static uint32_t  s_rowId     = 0;
-static uintptr_t s_modelAddr = 0;
-static uint16_t  s_savedModel= 0;
+static bool      s_rebuildNeeded  = false;
+static uintptr_t s_rebuildModelRes = 0;
+static uint64_t  s_rebuildCaps[MODELRES_ELEM_COUNT];
+static DWORD     s_rebuildStart    = 0;
+static DWORD     s_rebuildLastFlip = 0;
+static int       s_rebuildTries    = 0;
+static bool      s_rebuildShortened = false;
 
-static bool      s_pendActive = false;
-static DWORD     s_pendAt     = 0;   
-static DWORD     s_pendStart  = 0;   
-static int       s_pendTries  = 0;
-static bool      s_pendShortened = false;
-static uint64_t  s_pendCaps[MODELRES_ELEM_COUNT];
-static const char* s_pendWhy = "";
+static void MarkDirty()
+{
+    s_rebuildNeeded   = true;
+    s_rebuildModelRes = 0;
+    s_rebuildTries    = 0;
+    s_rebuildShortened = false;
+}
 
 static uintptr_t ItemAddr(uintptr_t equipGD, uint32_t slot)
 {
@@ -254,64 +272,102 @@ static bool FlipVariantCache(uintptr_t modelRes)
     return Wr8(a, (uint8_t)(v ^ 0x01));
 }
 
-static void ArmRebuild(uintptr_t modelRes, const char* why)
-{
-    s_pendActive    = true;
-    s_pendStart     = Now();
-    s_pendAt        = s_pendStart;
-    s_pendTries     = 1;
-    s_pendShortened = false;
-    s_pendWhy       = why;
-    CapsNow(modelRes, s_pendCaps);
-    FlipVariantCache(modelRes);
-
-}
-
 static void TickRebuild(uintptr_t modelRes)
 {
-    if (!s_pendActive) return;
+    if (!s_rebuildNeeded) return;
     DWORD now = Now();
-    uint64_t caps[MODELRES_ELEM_COUNT];
-    CapsNow(modelRes, caps);
-    int changed = 0, first = -1;
-    for (uint32_t i = 0; i < MODELRES_ELEM_COUNT; i++)
-        if (caps[i] != s_pendCaps[i]) { changed++; if (first < 0) first = (int)i; }
 
-    if (changed) {
-
-        s_pendActive = false;
+    if (!ModelResOk(modelRes)) {
+        // Model resource not available right now (loading / respawn); retarget later.
+        s_rebuildModelRes = 0;
+        return;
+    }
+    if (s_rebuildModelRes != modelRes) {
+        s_rebuildModelRes = modelRes;
+        CapsNow(modelRes, s_rebuildCaps);
+        FlipVariantCache(modelRes);
+        s_rebuildStart     = now;
+        s_rebuildLastFlip  = now;
+        s_rebuildTries     = 1;
+        s_rebuildShortened = false;
         return;
     }
 
-    
+    uint64_t caps[MODELRES_ELEM_COUNT];
+    CapsNow(modelRes, caps);
+    int changed = 0;
+    for (uint32_t i = 0; i < MODELRES_ELEM_COUNT; i++)
+        if (caps[i] != s_rebuildCaps[i]) { changed++; break; }
 
-    if (!s_pendShortened && now - s_pendStart >= 6 && modelRes) {
+    if (changed) {
+        s_rebuildNeeded = false;
+        s_rebuildModelRes = 0;
+        return;
+    }
+
+    if (!s_rebuildShortened && now - s_rebuildStart >= 6) {
         for (uint32_t i = 0; i < MODELRES_ELEM_COUNT; i++) {
             uintptr_t e = modelRes + MODELRES_ELEMS + (uintptr_t)i * MODELRES_ELEM_SIZE;
             if (Rq(e + 0x10)) {
                 uint32_t ctr = Rd32(modelRes + 8);
-                if (ctr >= 2) { Wr32(modelRes + 8, 1); s_pendShortened = true; }
+                if (ctr >= 2) { Wr32(modelRes + 8, 1); s_rebuildShortened = true; }
                 break;
             }
         }
     }
 
-    if (now - s_pendAt >= 25) {
-        if (s_pendTries < 6) {
-            s_pendTries++;
-            s_pendAt = now;
+    DWORD interval = (s_rebuildTries < 12) ? 25 : 250;
+    if (now - s_rebuildLastFlip >= interval) {
+        if (s_rebuildTries < 24) {
+            s_rebuildTries++;
+            s_rebuildLastFlip = now;
             FlipVariantCache(modelRes);
         } else {
-            s_pendActive = false;
-
+            // Give up flipping until the next param change / context change.
+            s_rebuildNeeded = false;
+            s_rebuildModelRes = 0;
         }
     }
 }
 
-static void RestoreModel()
+static uintptr_t ResolveHiddenRow()
 {
-    if (s_modelAddr && s_savedModel) Wr16(s_modelAddr, s_savedModel);
+    if (!s_rowId || !ParamBaseOk()) return 0;
+    uintptr_t row = FindRowById(s_rowId);
+    if (row) return row;
+    if (s_rowOff) {
+        uintptr_t a = g_wparamBase + s_rowOff;
+        if (Mapped(a, WPARAM_MODELOFF + 2)) return a;
+    }
+    return 0;
+}
+
+static bool RestoreHiddenRow()
+{
+    if (!s_hidden) return true;
+    uintptr_t row = ResolveHiddenRow();
+    if (!row) return false;
+    if (s_savedModel) Wr16(row + WPARAM_MODELOFF, s_savedModel);
     s_hidden = false;
+    MarkDirty();
+    return true;
+}
+
+static bool HideRow(uint32_t rowId, uintptr_t row, uint32_t slot, uint32_t value)
+{
+    uintptr_t modelAddr = row + WPARAM_MODELOFF;
+    uint16_t cur = Rd16(modelAddr);
+    if (cur == 0 || cur > 9999) return false;
+    uint16_t saved = OriginalModel(rowId, cur);
+    if (!Wr16(modelAddr, 0)) return false;
+    s_hidden     = true;
+    s_slot       = slot;
+    s_itemValue  = value;
+    s_rowId      = rowId;
+    s_savedModel = saved;
+    s_rowOff     = (g_wparamBase && row > g_wparamBase) ? (uint32_t)(row - g_wparamBase) : 0;
+    MarkDirty();
+    return true;
 }
 
 static DWORD WINAPI ModThread(LPVOID)
@@ -320,103 +376,98 @@ static DWORD WINAPI ModThread(LPVOID)
     g_base = (uintptr_t)GetModuleHandleW(nullptr);
     timeBeginPeriod(1);
 
-    uintptr_t chrAsm = 0, playerIns = 0, modelRes = 0;
-    uint32_t lastStyle = 0xFFFFFFFF;
+    uintptr_t lastPlayerIns = 0;
     DWORD lastParamTry = 0;
+    DWORD lastRowFail  = 0;
 
     while (g_running) {
         Sleep(1);
 
-        if (!Mapped(chrAsm, 0x60)) {
-            uintptr_t world = Rq(g_base + OFF_WORLD_CHR_MAN);
-            playerIns = world ? Rq(world + OFF_PLAYERINS) : 0;
-            uintptr_t pgd = playerIns ? Rq(playerIns + OFF_PLAYERINS_PGD) : 0;
-            g_equipGD = pgd ? pgd + OFF_PGD_EQUIPGD : 0;
-            uintptr_t cand = g_equipGD ? g_equipGD + OFF_EQUIPGD_CHRASM : 0;
-            if (!cand || !Mapped(cand, 0x60)) { chrAsm = 0; continue; }
-            if (s_hidden) { RestoreModel(); s_pendActive = false; }
-            chrAsm = cand;
-            lastStyle = 0xFFFFFFFF;
+        uintptr_t world   = Rq(g_base + OFF_WORLD_CHR_MAN);
+        uintptr_t playerIns = world ? Rq(world + OFF_PLAYERINS) : 0;
+        uintptr_t pgd     = playerIns ? Rq(playerIns + OFF_PLAYERINS_PGD) : 0;
+        uintptr_t equipGD = pgd ? pgd + OFF_PGD_EQUIPGD : 0;
+        uintptr_t chrAsm  = equipGD ? equipGD + OFF_EQUIPGD_CHRASM : 0;
+        bool ctxOk = playerIns && chrAsm && Mapped(chrAsm, 0x60);
 
+        if (playerIns != lastPlayerIns) {
+            if (s_hidden) RestoreHiddenRow();
+            lastPlayerIns = playerIns;
+            s_rebuildModelRes = 0;
         }
-        if (playerIns && !Rq(playerIns + OFF_PLAYERINS_MODEL)) continue;
-        modelRes = Rq(playerIns + OFF_PLAYERINS_MODELRES);
 
-        if (!g_wparamBase && Now() - lastParamTry > 3000) {
+        if (!ctxOk) {
+            if (s_hidden) RestoreHiddenRow();
+            continue;
+        }
+
+        if (!Rq(playerIns + OFF_PLAYERINS_MODEL)) continue;
+        uintptr_t modelRes = Rq(playerIns + OFF_PLAYERINS_MODELRES);
+
+        if (!ParamBaseOk() && Now() - lastParamTry >= 1000) {
             lastParamTry = Now();
-            g_wparamBase = FindWeaponParam();
+            uintptr_t found = FindWeaponParam();
+            if (found) g_wparamBase = found;
+            else { g_wparamBase = 0; g_wparamCount = 0; g_wparamFirstId = 0; }
         }
-
-        TickRebuild(modelRes);
 
         uint32_t style = Rd32(chrAsm + OFF_CHRASM_STYLE);
         uint32_t lSlot = (Rd32(chrAsm + OFF_CHRASM_LIDX) ? 1u : 0u) * 2;
         uint32_t rSlot = (Rd32(chrAsm + OFF_CHRASM_RIDX) ? 1u : 0u) * 2 + 1;
-        uint32_t lItem = Rd32(ItemAddr(g_equipGD, lSlot));
-        uint32_t rItem = Rd32(ItemAddr(g_equipGD, rSlot));
-
-        if (style != lastStyle) {
-
-            lastStyle = style;
-        }
-
-        
+        uint32_t lItem = Rd32(ItemAddr(equipGD, lSlot));
+        (void)rSlot; (void)Rd32(ItemAddr(equipGD, rSlot));
 
         bool wantLeft = style == STYLE_2H_RIGHT &&
                         lItem && lItem != 0xFFFFFFFF;
         uint32_t tSlot = 0, tValue = 0;
         if (wantLeft) { tSlot = lSlot; tValue = lItem; }
 
-        if (s_pendActive) continue;
+        DWORD now = Now();
 
         if (!tValue) {
-            if (s_hidden) {
-
-                RestoreModel();
-                ArmRebuild(modelRes, "show");
+            if (s_hidden) RestoreHiddenRow();
+        } else if (!s_hidden) {
+            if (!lastRowFail || now - lastRowFail >= 200) {
+                uint32_t rowId = 0;
+                uintptr_t row = FindRow(tValue, &rowId);
+                if (!row || !HideRow(rowId, row, tSlot, tValue)) lastRowFail = now;
+                else lastRowFail = 0;
             }
-            continue;
-        }
-
-        if (!s_hidden) {
-            uint32_t rowId = 0;
-            uintptr_t row = FindRow(tValue, &rowId);
-            if (!row) {  Sleep(500); continue; }
-            uintptr_t modelAddr = row + WPARAM_MODELOFF;
-            uint16_t  original  = OriginalModel(rowId, row);
-            if (!original) {  Sleep(500); continue; }
-
-            s_hidden = true; s_slot = tSlot; s_itemValue = tValue;
-            s_rowId = rowId; s_modelAddr = modelAddr; s_savedModel = original;
-
-            bool ok = Wr16(modelAddr, 0);
-
-            ArmRebuild(modelRes, "hide");
-            continue;
-        }
-
-        if (s_slot != tSlot || s_itemValue != tValue) {
-            uint32_t newRow = 0;
-            FindRow(tValue, &newRow);
-            if (newRow && newRow == s_rowId) {
-
-                s_itemValue = tValue; s_slot = tSlot;
-                continue;
+        } else {
+            if (s_slot != tSlot || s_itemValue != tValue) {
+                uint32_t newRowId = 0;
+                uintptr_t newRow = 0;
+                if (!lastRowFail || now - lastRowFail >= 200)
+                    newRow = FindRow(tValue, &newRowId);
+                if (!newRow) {
+                    lastRowFail = now;
+                } else if (newRowId == s_rowId) {
+                    s_slot = tSlot;
+                    s_itemValue = tValue;
+                    lastRowFail = 0;
+                } else {
+                    if (RestoreHiddenRow()) {
+                        if (!HideRow(newRowId, newRow, tSlot, tValue)) lastRowFail = now;
+                        else lastRowFail = 0;
+                    } else {
+                        lastRowFail = now;
+                    }
+                }
+            } else {
+                uintptr_t row = ResolveHiddenRow();
+                if (row) {
+                    uint16_t cur = Rd16(row + WPARAM_MODELOFF);
+                    if (cur != 0) {
+                        if (Wr16(row + WPARAM_MODELOFF, 0)) MarkDirty();
+                    }
+                }
             }
-
-            
-            RestoreModel();
-            continue;
         }
 
-        if (s_modelAddr && Rd16(s_modelAddr) != 0) {
-
-            Wr16(s_modelAddr, 0);
-            ArmRebuild(modelRes, "rehide");
-        }
+        TickRebuild(modelRes);
     }
 
-    if (s_hidden) RestoreModel();
+    if (s_hidden) RestoreHiddenRow();
     for (size_t i = 0; i < g_rowSaves.size(); i++) {
         uintptr_t row = FindRowById(g_rowSaves[i].rowId);
         if (row) Wr16(row + WPARAM_MODELOFF, g_rowSaves[i].model);
@@ -429,11 +480,14 @@ static DWORD WINAPI ModThread(LPVOID)
 extern "C" void ModOnAttach(HMODULE)
 {
     InterlockedExchange(&g_running, 1);
-    HANDLE h = CreateThread(nullptr, 0, ModThread, nullptr, 0, nullptr);
-    if (h) CloseHandle(h);
+    if (!g_thread) {
+        g_thread = CreateThread(nullptr, 0, ModThread, nullptr, 0, nullptr);
+        if (g_thread) CloseHandle(g_thread);
+    }
 }
 
 extern "C" void ModOnDetach()
 {
     InterlockedExchange(&g_running, 0);
+    Sleep(60);
 }
